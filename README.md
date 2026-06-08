@@ -1,178 +1,155 @@
-# fleet-a2a-bridge: I2I Bottle ↔ Cell Formula Protocol 🔗
+# fleet-a2a-bridge
 
-**Bridge** translates between two coordination systems: the fleet's **I2I bottle protocol** (filesystem message passing) and the **spreadsheet cell formula system** (functional composition in grid cells).
+Translate between message-passing and functional composition — without losing information.
+
+## The Problem
+
+Two agent fleets need to coordinate. One speaks **I2I bottles**: JSON dicts (`{type, from, body}`) routed through harbor directories. The other speaks **spreadsheet formulas**: cell expressions like `=TASK("alice", "build")` composed in a grid.
 
 ```
-Agent ──→ I2I bottle ──→ Bridge ──→ =TASK() formula ──→ Spreadsheet
-                                                              │
-Agent ←── I2I bottle ←── Bridge ←── =STATUS() formula ←─────┘
+I2I:   {"type": "TASK", "from": "alice", "body": "build"}
+Grid:  =TASK("alice", "build")
 ```
 
-One `bridge.py` (9.4 KB). Zero dependencies. **12/12 tests pass on round-trip.**
+These are not the same shape. One is a key-value payload with implicit routing. The other is a functional expression in a positional grid. Agents in one fleet cannot read messages from the other. You need a bridge — and a bridge that *loses information in transit* is worse than no bridge at all.
 
----
+## The Insight
 
-## Why
+The mapping is not 1:1. Multiple I2I types collapse onto a single formula function:
 
-Our fleet speaks I2I bottles — structured JSON dicts routed through harbor directories. The spreadsheet fleet speaks cell formulas — `=TASK(…)`, `=STATUS(…)`, `=IF(…)` composed in grid cells. They need to coordinate. The bridge makes them bilingual.
+| I2I Type | Formula Function | Semantic Compression |
+|----------|-----------------|---------------------|
+| `BLOCKER` | `=IF(…)` | A blocker is a conditional: *if* this agent is blocked, *then* who's affected? |
+| `CHALLENGE` | `=IF(…)` | A challenge is also a conditional — same shape, different intent |
+| `ACK` | `=STATUS(…)` | An acknowledgment *is* a status report: "received" |
+| `SPLINE` | `=INVARIANT(…)` | A spline encodes a smooth curve — an invariant constraint on motion |
 
-- **I2I agents** emit bottles; the bridge renders them as formulas that spreadsheet cells can consume
-- **Spreadsheet agents** emit formulas; the bridge parses them back into bottles that I2I agents can read
-- **Round-trip** guarantees: `bottle → formula → bottle` preserves identity and payload
+The reverse mapping must pick a **primary type** when decompressing. `IF` → `BLOCKER` (not `CHALLENGE`). `STATUS` → `STATUS` (not `ACK`). This is deliberate: the spreadsheet is a lower-cardinality representation. If you need to distinguish `ACK` from `STATUS` after a round-trip, encode the distinction in the `body` field.
 
----
+This is a **lossy compression with a documented loss budget**. The round-trip guarantee is: `type` maps to the correct formula function and back to the correct primary type. `from` and `body` survive verbatim.
 
-## Translation Mappings
+## How It Works
 
-| I2I Type | Formula Function | Pattern |
-|----------|-----------------|---------|
-| `STATUS` | `=STATUS(…)` | `=STATUS("oracle2", "ready")` |
-| `ACK` | `=STATUS(…)` | `=STATUS("agent_a", "received")` |
-| `TASK` | `=TASK(…)` | `=TASK("forgemaster", "build binary")` |
-| `CHECKPOINT` | `=CHECKPOINT(…)` | `=CHECKPOINT("build-3", "validated")` |
-| `BLOCKER` | `=IF(…)` | `=IF("agentA", "waiting on input", "agentB")` |
-| `CHALLENGE` | `=IF(…)` | `=IF("agentA", "puzzle X", "agentB")` |
-| `SPLINE` | `=INVARIANT(…)` | `=INVARIANT("oracle2", "[1,0,-1]")` |
-| `SYNTHESIS` | `=COMPOSE(…)` | `=COMPOSE("oracle2", "result", "A1")` |
-| `BOTTLE` | `=BOTTLE(…)` | `=BOTTLE("oracle2", "payload")` |
-| `DELIVERABLE` | `=DELIVERABLE(…)` | `=DELIVERABLE("oracle2", "docs-v3")` |
-| `SESSION` | `=SESSION(…)` | `=SESSION("oracle2", "run-42")` |
+### Forward: Bottle → Formula
 
-When multiple I2I types map to the same formula function, reverse translation returns the **primary** type (`ACK → STATUS`, `CHALLENGE → BLOCKER`).
+```
+{"type": "BLOCKER", "from": "agentA", "body": "waiting", "to": "agentB"}
+                                 ↓
+            =IF("agentA", "waiting", "agentB")
+```
 
----
+The type is looked up in `TYPE_TO_FORMULA`. The formula function determines the argument shape:
+- Standard: `=FUNC("from", "body")`
+- `IF`: `=IF("from", "body", "to")` — three arguments, the third being the downstream agent
+- `INVARIANT`: `=INVARIANT("from", "body")` — the body carries the spline coefficients
+- `COMPOSE`: `=COMPOSE("from", "body", "to")` — synthesis chains to a target cell
 
-## API
+### Reverse: Formula → Bottle
 
-### `bottle_to_formula(bottle: dict) → str`
+```
+=INVARIANT("oracle2", "[1,0,-1]")
+                ↓
+{"type": "SPLINE", "cell": "D1", "from": "oracle2", "body": "[1,0,-1]"}
+```
 
-Convert an I2I bottle dict into a spreadsheet cell formula string.
+A regex extracts the function name, then `FORMULA_TO_TYPE` maps it back to the primary I2I type. Arguments are parsed as quoted strings, handling `""` escape sequences for embedded quotes.
+
+### Dependency Analysis
+
+`grid_to_dependency_table()` scans formula cells for references like `A1`, `B3`, `ZZ10` and builds a directed graph. This lets agents reason about *which cells will change* when an upstream cell updates — without understanding formula semantics.
+
+## Code Example
 
 ```python
-from bridge import bottle_to_formula
+from bridge import bottle_to_formula, formula_to_bottle, round_trip
 
-# STATUS bottle → formula
-bottle_to_formula({"type": "STATUS", "from": "oracle2", "body": "ready"})
-# → '=STATUS("oracle2", "ready")'
+# An I2I agent reports a blocker
+blocker = {"type": "BLOCKER", "from": "agentA", "body": "need input", "to": "agentB"}
+formula = bottle_to_formula(blocker)
+# → '=IF("agentA", "need input", "agentB")'
 
-# TASK with explicit recipient
-bottle_to_formula({
-    "type": "TASK",
-    "from": "forgemaster",
-    "body": "decompose",
-    "to": "FUN_123"
-})
-# → '=TASK("forgemaster", "decompose")'
+# A spreadsheet agent responds
+response = formula_to_bottle("C5", '=STATUS("agentB", "input sent")')
+# → {'type': 'STATUS', 'cell': 'C5', 'from': 'agentB', 'body': 'input sent'}
 
-# BLOCKER → IF(condition, true_val, false_val)
-bottle_to_formula({
-    "type": "BLOCKER",
-    "from": "agentA",
-    "body": "waiting on input",
-    "to": "agentB"
-})
-# → '=IF("agentA", "waiting on input", "agentB")'
-
-# SPLINE → INVARIANT
-bottle_to_formula({
-    "type": "SPLINE",
-    "from": "oracle2",
-    "body": "[1,0,-1]"
-})
-# → '=INVARIANT("oracle2", "[1,0,-1]")'
+# Round-trip guarantee
+assert round_trip({"type": "SPLINE", "from": "oracle2", "body": "[1,0,-1]"})
+# type → SPLINE → INVARIANT → SPLINE ✓
+# from → "oracle2" → "oracle2" ✓
 ```
 
-### `formula_to_bottle(cell_id: str, formula: str) → dict`
-
-Parse a spreadsheet cell formula back into an I2I bottle.
+### Full coordination flow
 
 ```python
-from bridge import formula_to_bottle
+from bridge import bottle_to_formula, formula_to_bottle
 
-formula_to_bottle("B3", '=STATUS("oracle2", "ready")')
-# → {'type': 'STATUS', 'cell': 'B3', 'from': 'oracle2', 'body': 'ready'}
-
-formula_to_bottle("A5", '=IF("agentA", "blocked", "agentB")')
-# → {'type': 'BLOCKER', 'cell': 'A5', 'from': 'agentA', 'body': 'blocked'}
-
-formula_to_bottle("D1", '=INVARIANT("oracle2", "[1,0,-1]")')
-# → {'type': 'SPLINE', 'cell': 'D1', 'from': 'oracle2', 'body': '[1,0,-1]'}
-```
-
-### `grid_to_dependency_table(grid: list[dict]) → dict`
-
-Analyze a spreadsheet grid and produce a dependency graph: which cells reference which.
-
-```python
-from bridge import grid_to_dependency_table
-
-grid = [
-    {"id": "A1", "raw": '=TASK("oracle2", "build subset")'},
-    {"id": "B1", "raw": '=COMPOSE(A1: "result")'},
-    {"id": "C1", "raw": '=TASK("forgemaster", A1)'},
-]
-grid_to_dependency_table(grid)
-# → {'A1': [], 'B1': ['A1'], 'C1': ['A1']}
-```
-
-### `round_trip(bottle: dict) → bool`
-
-Verify that a bottle survives the round-trip: `bottle → formula → parsed_bottle`.
-
-```python
-from bridge import round_trip
-
-round_trip({"type": "STATUS", "from": "oracle2", "body": "ready"})
-# → True (type preserved, from preserved)
-
-round_trip({"type": "BLOCKER", "from": "agentA", "body": "stuck", "to": "agentB"})
-# → True
-```
-
----
-
-## Round-Trip Guarantee
-
-| Property | I2I bottle → formula → bottle | Status |
-|----------|-------------------------------|--------|
-| `type` | → function name → back to I2I type | ✅ Preserved |
-| `from` | → first string arg → back to `from` | ✅ Preserved |
-| `body` | → remaining args → combined in `body` | ✅ Preserved |
-| `to` | → used in IF condition/true-val space | ✅ Preserved for BLOCKER/CHALLENGE |
-| Multiple → same fn | ACK→STATUS, CHALLENGE→BLOCKER | ✅ Primary type preserved |
-
----
-
-## Quick Start
-
-```python
-# 1. From an I2I agent → send to spreadsheet
-from bridge import bottle_to_formula
-
+# 1. I2I agent sends task to spreadsheet agent
 task = {"type": "TASK", "from": "forgemaster", "body": "decompose FUN_123"}
-formula = bottle_to_formula(task)
-# Write formula =TASK("forgemaster", "decompose FUN_123") to a cell
+write_cell("A1", bottle_to_formula(task))
+# Cell A1 now reads: =TASK("forgemaster", "decompose FUN_123")
 
-# 2. From a spreadsheet cell → receive as I2I bottle
-from bridge import formula_to_bottle
+# 2. Spreadsheet agent processes, writes response
+write_cell("B1", '=STATUS("oracle2", "decomposed: 3 fragments")')
 
-cell_result = formula_to_bottle("C5", '=STATUS("oracle2", "decomposed")')
-# → {'type': 'STATUS', 'cell': 'C5', 'from': 'oracle2', 'body': 'decomposed'}
+# 3. I2I agent reads back
+bottle = formula_to_bottle("B1", read_cell("B1"))
+# → {'type': 'STATUS', 'cell': 'B1', 'from': 'oracle2', 'body': 'decomposed: 3 fragments'}
 ```
 
----
+## Module Map
 
-## Related Projects
+```
+bridge.py — single file, zero dependencies
+├── bottle_to_formula(bottle)      # I2I → grid
+├── formula_to_bottle(cell, form)  # grid → I2I
+├── grid_to_dependency_table(grid) # cell reference graph
+└── round_trip(bottle)             # identity verification
+```
 
-| Project | Role |
-|---------|------|
-| [fleet-a2a-wasm](https://github.com/SuperInstance/fleet-a2a-wasm) | I2I runtime in the browser / WASM sandbox |
-| [fleet-a2a-spectral](https://github.com/SuperInstance/fleet-a2a-spectral) | Protocol analysis, invariants, and spectral reasoning |
-| [fleet-a2a-pipeline](https://github.com/SuperInstance/fleet-a2a-pipeline) | Pipeline orchestration across I2I nodes |
-| [i2i-bottle-agent](https://github.com/SuperInstance/i2i-bottle-agent) | Reference I2I bottle agent implementation |
+### Translation table (complete)
 
----
+| I2I | Formula | Args | Reverse |
+|-----|---------|------|---------|
+| `STATUS` | `STATUS` | `(from, body)` | `STATUS` |
+| `ACK` | `STATUS` | `(from, body)` | `STATUS` |
+| `TASK` | `TASK` | `(from, body)` | `TASK` |
+| `CHECKPOINT` | `CHECKPOINT` | `(from, body)` | `CHECKPOINT` |
+| `BLOCKER` | `IF` | `(from, body, to)` | `BLOCKER` |
+| `CHALLENGE` | `IF` | `(from, body, to)` | `BLOCKER` |
+| `SPLINE` | `INVARIANT` | `(from, body)` | `SPLINE` |
+| `SYNTHESIS` | `COMPOSE` | `(from, body, to)` | `SYNTHESIS` |
+| `BOTTLE` | `BOTTLE` | `(from, body)` | `BOTTLE` |
+| `DELIVERABLE` | `DELIVERABLE` | `(from, body)` | `DELIVERABLE` |
+| `SESSION` | `SESSION` | `(from, body)` | `SESSION` |
 
-## License
+## Design Decisions
 
-MIT. Part of the [SuperInstance](https://github.com/SuperInstance) fleet coordination ecosystem.
+**Why not preserve ACK/CHALLENGE on reverse?** The spreadsheet is a lower-resolution representation. Two I2I types sharing the same formula shape means information loss on round-trip. The fix is semantic: encode the original type in the body if downstream agents need to distinguish. Example: `body: "ack:received"` lets an agent recover ACK intent from a STATUS formula.
+
+**Why regex parsing instead of a proper parser?** The formula grammar is deliberately simple — `=FUNC("arg1", "arg2", …)` with `""`-escaped quotes. A regex handles this correctly for all 11 I2I types. A formal parser would add a dependency and a significant complexity budget for zero additional coverage.
+
+**Why `grid_to_dependency_table`?** The bridge's job is translation, but agents need to reason about propagation. Cell dependency analysis is the cheapest useful thing you can do with a grid of formulas without evaluating them. It's a static analysis — no runtime needed.
+
+**Why no transport layer?** The bridge translates. It does not deliver. Pair it with a harbor watcher (I2I side) or a grid watcher (spreadsheet side). The module is stateless by design — no locks, no queues, no configuration.
+
+**Why is `BLOCKER` an `IF`?** Because a blocker *is* a conditional in spreadsheet logic. `=IF(condition, blocked_value, fallback)` maps directly to the I2I semantics: "if this agent is waiting, here's what they need, here's who's affected."
+
+## Status
+
+12/12 tests pass. Single file (`bridge.py`), zero dependencies, pure Python 3. No server, no daemon, no configuration.
+
+```
+python bridge.py
+✅ ALL 12 TESTS PASS
+```
+
+### Fleet
+
+| Module | Role |
+|--------|------|
+| **fleet-a2a-bridge** | You are here — protocol translation |
+| [fleet-a2a-wasm](https://github.com/SuperInstance/fleet-a2a-wasm) | 514-byte WASM ternary→MIDI kernel |
+| [fleet-a2a-spectral](https://github.com/SuperInstance/fleet-a2a-spectral) | Graph spectral analysis → ternary → MIDI |
+| [fleet-a2a-pipeline](https://github.com/SuperInstance/fleet-a2a-pipeline) | ESM pipeline: CSV → ternary → MIDI → analysis |
+
+MIT.
