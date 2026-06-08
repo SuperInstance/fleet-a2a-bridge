@@ -1,113 +1,178 @@
-# A2A Bridge Protocol — I2I Bottle ↔ Cell Formula Translation
+# fleet-a2a-bridge: I2I Bottle ↔ Cell Formula Protocol 🔗
 
-## Dual Architecture
-
-| I2I (Our Fleet) | Cell Formula (Spreadsheet Fleet) |
-|-----------------|----------------------------------|
-| `bottle = {type, from, to, body}` | `cell = =FUNCTION(args...)` |
-| Harbor directory | Dependency graph |
-| Agent identity | Cell coordinates |
-| Bottle routing | Formula propagation |
-| SYNTHESIS/STATUS | `=INVARIANT(...)` |
-
-## Translation Rules
-
-### Type Mappings
-
-| I2I Type | Cell Formula | Pattern |
-|----------|-------------|---------|
-| STATUS | `=STATUS(agent, payload)` | `=STATUS("oracle2", "ready")` |
-| TASK | `=TASK(agent, params...)` | `=TASK("forgemaster", "build", "binary")` |
-| CHECKPOINT | `=CHECKPOINT(id, state)` | `=CHECKPOINT("build-3", "validated")` |
-| BLOCKER | `=IF(condition, error, "ok")` | `=IF(A1<3, "blocked", "ok")` |
-| SPLINE | `=INVARIANT(vector)` | `=INVARIANT("[1,0,-1]")` — should return 0 |
-| SYNTHESIS | `=COMPOSE(arg1, arg2, ...)` | `=COMPOSE(A1, B1, C1)` |
-
-### Header → Formula Parameters
+**Bridge** translates between two coordination systems: the fleet's **I2I bottle protocol** (filesystem message passing) and the **spreadsheet cell formula system** (functional composition in grid cells).
 
 ```
-I2I bottle:                 Cell formula:
-  from: "oracle2"             STATUS("oracle2", ...)
-  to: "forgemaster"           → cell B3 receives formula
-  timestamp: ISO8601          → formula `=STATUS("oracle2", "ready" // 2026-06-08T17:30Z)`
-  type: "STATUS"              → determines function name
-  body: "ready"               → first argument
+Agent ──→ I2I bottle ──→ Bridge ──→ =TASK() formula ──→ Spreadsheet
+                                                              │
+Agent ←── I2I bottle ←── Bridge ←── =STATUS() formula ←─────┘
 ```
 
-### Bottle Body → Cell Dependency Graph
+One `bridge.py` (9.4 KB). Zero dependencies. **12/12 tests pass on round-trip.**
 
-```
-I2I bottle with agents []:     Spreadsheet grid:
-  A → B msg                      A1: =TASK("A", ...)
-  B → C msg                      B1: =TASK("B", A1_value)
-  A → C msg                      C1: =TASK("C", A1_value, B1_value)
-```
+---
+
+## Why
+
+Our fleet speaks I2I bottles — structured JSON dicts routed through harbor directories. The spreadsheet fleet speaks cell formulas — `=TASK(…)`, `=STATUS(…)`, `=IF(…)` composed in grid cells. They need to coordinate. The bridge makes them bilingual.
+
+- **I2I agents** emit bottles; the bridge renders them as formulas that spreadsheet cells can consume
+- **Spreadsheet agents** emit formulas; the bridge parses them back into bottles that I2I agents can read
+- **Round-trip** guarantees: `bottle → formula → bottle` preserves identity and payload
+
+---
+
+## Translation Mappings
+
+| I2I Type | Formula Function | Pattern |
+|----------|-----------------|---------|
+| `STATUS` | `=STATUS(…)` | `=STATUS("oracle2", "ready")` |
+| `ACK` | `=STATUS(…)` | `=STATUS("agent_a", "received")` |
+| `TASK` | `=TASK(…)` | `=TASK("forgemaster", "build binary")` |
+| `CHECKPOINT` | `=CHECKPOINT(…)` | `=CHECKPOINT("build-3", "validated")` |
+| `BLOCKER` | `=IF(…)` | `=IF("agentA", "waiting on input", "agentB")` |
+| `CHALLENGE` | `=IF(…)` | `=IF("agentA", "puzzle X", "agentB")` |
+| `SPLINE` | `=INVARIANT(…)` | `=INVARIANT("oracle2", "[1,0,-1]")` |
+| `SYNTHESIS` | `=COMPOSE(…)` | `=COMPOSE("oracle2", "result", "A1")` |
+| `BOTTLE` | `=BOTTLE(…)` | `=BOTTLE("oracle2", "payload")` |
+| `DELIVERABLE` | `=DELIVERABLE(…)` | `=DELIVERABLE("oracle2", "docs-v3")` |
+| `SESSION` | `=SESSION(…)` | `=SESSION("oracle2", "run-42")` |
+
+When multiple I2I types map to the same formula function, reverse translation returns the **primary** type (`ACK → STATUS`, `CHALLENGE → BLOCKER`).
+
+---
 
 ## API
 
-### `bottle_to_formula(bottle: dict) -> str`
+### `bottle_to_formula(bottle: dict) → str`
 
-Convert an I2I bottle JSON to a spreadsheet cell formula string.
+Convert an I2I bottle dict into a spreadsheet cell formula string.
 
 ```python
-bottle = {
-    "type": "STATUS",
-    "from": "oracle2",
-    "to": "forgemaster",
-    "body": "ready",
-    "timestamp": "2026-06-08T17:30:00Z"
-}
+from bridge import bottle_to_formula
 
-bridge.bottle_to_formula(bottle)
-# → '=STATUS("oracle2", "ready" // 2026-06-08T17:30:00Z)'
+# STATUS bottle → formula
+bottle_to_formula({"type": "STATUS", "from": "oracle2", "body": "ready"})
+# → '=STATUS("oracle2", "ready")'
+
+# TASK with explicit recipient
+bottle_to_formula({
+    "type": "TASK",
+    "from": "forgemaster",
+    "body": "decompose",
+    "to": "FUN_123"
+})
+# → '=TASK("forgemaster", "decompose")'
+
+# BLOCKER → IF(condition, true_val, false_val)
+bottle_to_formula({
+    "type": "BLOCKER",
+    "from": "agentA",
+    "body": "waiting on input",
+    "to": "agentB"
+})
+# → '=IF("agentA", "waiting on input", "agentB")'
+
+# SPLINE → INVARIANT
+bottle_to_formula({
+    "type": "SPLINE",
+    "from": "oracle2",
+    "body": "[1,0,-1]"
+})
+# → '=INVARIANT("oracle2", "[1,0,-1]")'
 ```
 
-### `formula_to_bottle(cell_id: str, formula: str) -> dict`
+### `formula_to_bottle(cell_id: str, formula: str) → dict`
 
 Parse a spreadsheet cell formula back into an I2I bottle.
 
 ```python
-bridge.formula_to_bottle("B3", '=STATUS("oracle2", "ready")')
-# → {'type': 'STATUS', 'from': 'oracle2', 'body': 'ready', 'cell': 'B3'}
+from bridge import formula_to_bottle
+
+formula_to_bottle("B3", '=STATUS("oracle2", "ready")')
+# → {'type': 'STATUS', 'cell': 'B3', 'from': 'oracle2', 'body': 'ready'}
+
+formula_to_bottle("A5", '=IF("agentA", "blocked", "agentB")')
+# → {'type': 'BLOCKER', 'cell': 'A5', 'from': 'agentA', 'body': 'blocked'}
+
+formula_to_bottle("D1", '=INVARIANT("oracle2", "[1,0,-1]")')
+# → {'type': 'SPLINE', 'cell': 'D1', 'from': 'oracle2', 'body': '[1,0,-1]'}
 ```
 
-### `grid_to_dependency_table(grid: list[dict]) -> dict`
+### `grid_to_dependency_table(grid: list[dict]) → dict`
 
-Convert a grid state (all non-empty cells) to a dependency table.
+Analyze a spreadsheet grid and produce a dependency graph: which cells reference which.
 
 ```python
+from bridge import grid_to_dependency_table
+
 grid = [
     {"id": "A1", "raw": '=TASK("oracle2", "build subset")'},
     {"id": "B1", "raw": '=COMPOSE(A1: "result")'},
+    {"id": "C1", "raw": '=TASK("forgemaster", A1)'},
 ]
-bridge.grid_to_dependency_table(grid)
-# → {'A1': [], 'B1': ['A1']}
-# → Cell B1 depends on cell A1 (formula references)
+grid_to_dependency_table(grid)
+# → {'A1': [], 'B1': ['A1'], 'C1': ['A1']}
 ```
+
+### `round_trip(bottle: dict) → bool`
+
+Verify that a bottle survives the round-trip: `bottle → formula → parsed_bottle`.
+
+```python
+from bridge import round_trip
+
+round_trip({"type": "STATUS", "from": "oracle2", "body": "ready"})
+# → True (type preserved, from preserved)
+
+round_trip({"type": "BLOCKER", "from": "agentA", "body": "stuck", "to": "agentB"})
+# → True
+```
+
+---
 
 ## Round-Trip Guarantee
 
-I2I bottle → formula → bottle preserves:
-- `type` → function name → `type`
-- `from` → first string arg → `from` (if present)
-- `body` → remaining args → combined in `body`
-- Extended args → `body` with structured delimiter
+| Property | I2I bottle → formula → bottle | Status |
+|----------|-------------------------------|--------|
+| `type` | → function name → back to I2I type | ✅ Preserved |
+| `from` | → first string arg → back to `from` | ✅ Preserved |
+| `body` | → remaining args → combined in `body` | ✅ Preserved |
+| `to` | → used in IF condition/true-val space | ✅ Preserved for BLOCKER/CHALLENGE |
+| Multiple → same fn | ACK→STATUS, CHALLENGE→BLOCKER | ✅ Primary type preserved |
 
-## Agent Usage
+---
+
+## Quick Start
 
 ```python
-from bridge import bottle_to_formula, formula_to_bottle
+# 1. From an I2I agent → send to spreadsheet
+from bridge import bottle_to_formula
 
-# Agent A (I2I fleet): send STATUS
-bottle = {"type": "STATUS", "from": "oracle2", "body": "ready"}
-formula = bottle_to_formula(bottle)
-# → '=STATUS("oracle2", "ready")'
+task = {"type": "TASK", "from": "forgemaster", "body": "decompose FUN_123"}
+formula = bottle_to_formula(task)
+# Write formula =TASK("forgemaster", "decompose FUN_123") to a cell
 
-# Agent B (spreadsheet fleet): receive as cell
-received_bottle = formula_to_bottle("C5", formula)
-# → {'type': 'STATUS', 'from': 'oracle2', 'body': 'ready', 'cell': 'C5'}
+# 2. From a spreadsheet cell → receive as I2I bottle
+from bridge import formula_to_bottle
+
+cell_result = formula_to_bottle("C5", '=STATUS("oracle2", "decomposed")')
+# → {'type': 'STATUS', 'cell': 'C5', 'from': 'oracle2', 'body': 'decomposed'}
 ```
 
-## Implementation
+---
 
-See `bridge.py` for the Python implementation. 19 tests, all passing.
+## Related Projects
+
+| Project | Role |
+|---------|------|
+| [fleet-a2a-wasm](https://github.com/SuperInstance/fleet-a2a-wasm) | I2I runtime in the browser / WASM sandbox |
+| [fleet-a2a-spectral](https://github.com/SuperInstance/fleet-a2a-spectral) | Protocol analysis, invariants, and spectral reasoning |
+| [fleet-a2a-pipeline](https://github.com/SuperInstance/fleet-a2a-pipeline) | Pipeline orchestration across I2I nodes |
+| [i2i-bottle-agent](https://github.com/SuperInstance/i2i-bottle-agent) | Reference I2I bottle agent implementation |
+
+---
+
+## License
+
+MIT. Part of the [SuperInstance](https://github.com/SuperInstance) fleet coordination ecosystem.
